@@ -144,6 +144,14 @@ static void open_encoder(const char *gpu, int fps, int kbit, const char *sock) {
     enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     enc->hw_frames_ctx = av_buffer_ref(av_buffersink_get_hw_frames_ctx(out));
     av_opt_set_int(enc->priv_data, "async_depth", 1, 0);
+    // the chip's separate low-power encoder: faster, but often only at a fixed quality (no bit rate cap)
+    const char *qp = getenv("SIDECAST_QP");
+    if (qp && atoi(qp) > 0) {
+        enc->bit_rate = enc->rc_max_rate = enc->rc_buffer_size = 0;
+        av_opt_set_int(enc->priv_data, "low_power", 1, 0);
+        av_opt_set(enc->priv_data, "rc_mode", "CQP", 0);
+        av_opt_set_int(enc->priv_data, "qp", atoi(qp), 0);
+    }
     av(avcodec_open2(enc, c, NULL), "encoder");
 
     snprintf(s, sizeof s, "unix:%s", sock);

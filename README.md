@@ -66,6 +66,11 @@ SSH with a key that can do nothing else. The NetworkManager profile `sidecast-us
 `AUDIO`: `default` sends all sound to the Mac while sidecast runs, `on` only what you send to the
 speaker "Mac", `off` none.
 
+For a 14-inch MacBook's own resolution over USB: `SIZE=3024x1962 SCALE=1.5` and `export SIDECAST_QP=24`.
+`SIDECAST_QP` (lower is sharper, about 18 to 30) uses Intel's separate low-power encoder at a fixed quality:
+faster, but without a bit rate cap, so not for a slow network. An i5-11500H reaches 58 fps this way with an app
+that is light on the GPU, about 34 with one that is not. If `sidecast log` says "using the slower path", remove it.
+
 ## Latency
 
 Over USB on the author's machines, full motion at 1920x1246: 59 fps, round trip 2 ms.
