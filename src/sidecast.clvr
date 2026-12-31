@@ -1,0 +1,541 @@
+// sidecast PORT: relays a screen (FLV with H.264, from ffmpeg over the Unix socket `video.sock`)
+// and sound (raw samples over `audio.sock`) to one browser over a WebSocket, and that browser's
+// camera (H.264) to ffmpeg over `cam.sock`.
+// It listens on loopback only and sees no files but those below CLEVER_ROOT: `index.html`,
+// `token` and the three sockets.
+
+// ---- bytes ------------------------------------------------------------------------------
+
+fun lower(c: U8): U8 = if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+
+// where `n` (lower case) first occurs in `h` at or after `from`, ignoring case; else `h.len`
+fun findText(h: &Bytes, n: &Bytes, from: U64): U64 {
+  if (n.len == 0u64 || h.len < n.len) { return h.len }
+  for (i in from until h.len - n.len + 1u64) {
+    var same = true
+    for (j in 0u64 until n.len) {
+      if (same && lower(h[i + j]) != n[j]) { same = false }
+    }
+    if (same) { return i }
+  }
+  h.len
+}
+
+fun startsAt(h: &Bytes, at: U64, n: &Bytes): Bool {
+  if (at > h.len || n.len > h.len - at) { return false }
+  for (j in 0u64 until n.len) { if (h[at + j] != n[j]) { return false } }
+  true
+}
+
+fun be(b: &Bytes, at: U64, n: U64): U64 {
+  var x = 0u64
+  for (i in 0u64 until n) { x = (x << 8) | b[at + i].toU64() }
+  x
+}
+
+fun putBe(out: &mut Buf<U8>, x: U64, n: U64) {
+  for (i in 0u64 until n) { out.push((x >> (8u64 * (n - 1u64 - i)).truncU32()).truncU8()) }
+}
+
+fun decimal(b: &Bytes): U64 {
+  var x = 0u64
+  for (i in 0u64 until b.len) {
+    if (b[i] >= 48u8 && b[i] <= 57u8) { x = x *% 10u64 +% (b[i] - 48u8).toU64() }
+  }
+  x
+}
+
+// drops the first `n` bytes
+fun dropFront(b: &mut Buf<U8>, n: U64) {
+  if (n == 0u64) { return }
+  var rest = Bytes()
+  if (n < b.len) { rest.append(b.sub(n, b.len - n)) }
+  b = rest
+}
+
+// ---- the WebSocket handshake: SHA-1 and base64 --------------------------------------------
+
+fun rol(x: U32, n: U32): U32 = (x << n) | (x >> (32u32 - n))
+
+fun sha1(m: &Bytes): Bytes {
+  var b = Bytes()
+  b.append(m)
+  b.push(128u8)
+  while (b.len % 64u64 != 56u64) decreases (64u64 - (b.len + 7u64) % 64u64) { b.push(0u8) }
+  putBe(b, m.len * 8u64, 8u64)
+  var h0 = 0x67452301u32
+  var h1 = 0xEFCDAB89u32
+  var h2 = 0x98BADCFEu32
+  var h3 = 0x10325476u32
+  var h4 = 0xC3D2E1F0u32
+  for (k in 0u64 until b.len / 64u64) {
+    var w = Buf<U32>()
+    for (i in 0u64 until 16u64) { w.push(be(b, 64u64 * k + 4u64 * i, 4u64).truncU32()) }
+    for (i in 16u64 until 80u64) {
+      w.push(rol(w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64], 1u32))
+    }
+    var a = h0
+    var c1 = h1
+    var c = h2
+    var d = h3
+    var e = h4
+    for (i in 0u64 until 80u64) {
+      val f = if (i < 20u64) { (c1 & c) | (~c1 & d) }
+        else if (i < 40u64) { c1 ^ c ^ d }
+        else if (i < 60u64) { (c1 & c) | (c1 & d) | (c & d) }
+        else { c1 ^ c ^ d }
+      val q = if (i < 20u64) { 0x5A827999u32 }
+        else if (i < 40u64) { 0x6ED9EBA1u32 }
+        else if (i < 60u64) { 0x8F1BBCDCu32 }
+        else { 0xCA62C1D6u32 }
+      val t = rol(a, 5u32) +% f +% e +% q +% w[i]
+      e = d
+      d = c
+      c = rol(c1, 30u32)
+      c1 = a
+      a = t
+    }
+    h0 = h0 +% a
+    h1 = h1 +% c1
+    h2 = h2 +% c
+    h3 = h3 +% d
+    h4 = h4 +% e
+  }
+  var out = Bytes()
+  putBe(out, h0.toU64(), 4u64)
+  putBe(out, h1.toU64(), 4u64)
+  putBe(out, h2.toU64(), 4u64)
+  putBe(out, h3.toU64(), 4u64)
+  putBe(out, h4.toU64(), 4u64)
+  out
+}
+
+fun base64(b: &Bytes): Bytes {
+  val abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  var out = Bytes()
+  for (g in 0u64 until (b.len + 2u64) / 3u64) {
+    val at = 3u64 * g
+    val left = b.len - at
+    val x = (b[at].toU64() << 16) |
+      (if (left > 1u64) { b[at + 1u64].toU64() << 8 } else { 0u64 }) |
+      (if (left > 2u64) { b[at + 2u64].toU64() } else { 0u64 })
+    out.push(abc[(x >> 18) & 63u64])
+    out.push(abc[(x >> 12) & 63u64])
+    out.push(if (left > 1u64) { abc[(x >> 6) & 63u64] } else { 61u8 })
+    out.push(if (left > 2u64) { abc[x & 63u64] } else { 61u8 })
+  }
+  out
+}
+
+// ---- WebSocket frames ---------------------------------------------------------------------
+
+const maxFrame: U64 = 8388608u64
+
+// `head + len` bytes are there from `at` on, in `have` bytes. `len` comes from the network and
+// may be anything up to 2^64 - 1.
+fun fits(at: U64, head: U64, len: U64, have: U64): Bool =
+  at <= have && head <= have - at && len <= have - at - head
+
+// a frame that fits ends inside the buffer, and computing its end does not overflow
+law fits_inside(at: U64, head: U64, len: U64, have: U64):
+  !fits(at, head, len, have) ||
+    (at +% head >= at && at +% head +% len >= at +% head && at +% head +% len <= have)
+  proof by bv
+
+// masking twice with the same byte gives the byte back
+law mask_twice(x: U8, m: U8): (x ^ m) ^ m == x
+  proof by bv
+
+fun frameHead(out: &mut Buf<U8>, op: U8, len: U64) {
+  out.push(0x80u8 | op)
+  if (len < 126u64) { out.push(len.truncU8()) }
+  else if (len < 65536u64) {
+    out.push(126u8)
+    putBe(out, len, 2u64)
+  } else {
+    out.push(127u8)
+    putBe(out, len, 8u64)
+  }
+}
+
+// ---- output queues ------------------------------------------------------------------------
+
+// connection `h` (0: none) and the bytes it has not taken yet
+data Queue(val h: U64, val buf: Bytes)
+
+fun Queue.reset(&mut this, h: U64) { this = Queue(h, Bytes()) }
+
+// sends what the connection takes now; false when the connection is broken
+partial fun drain(net: &mut Net, p: U64, q: &mut Queue): Bool {
+  if (q.h == 0u64) { return true }
+  var done = 0u64
+  while (done < q.buf.len) {
+    val r = net.send(q.h, q.buf.sub(done, q.buf.len - done))
+    if (r == fsFail) { return false }
+    if (r == netAgain || r == 0u64) { break }
+    done = done + r
+  }
+  dropFront(q.buf, done)
+  net.watch(p, q.h, if (q.buf.len > 0u64) { 3u64 } else { 1u64 })
+  true
+}
+
+// for short answers on a new connection, which always fit the socket's buffer
+partial fun sendNow(net: &mut Net, h: U64, b: &Bytes) {
+  var done = 0u64
+  while (done < b.len) {
+    val r = net.send(h, b.sub(done, b.len - done))
+    if (r == 0u64 || r >= netAgain) { return }
+    done = done + r
+  }
+}
+
+fun reply(status: &Bytes, kind: &Bytes, body: &Bytes): Bytes {
+  var r = Bytes()
+  r.append(b"HTTP/1.1 ")
+  r.append(status)
+  r.append(b"\r\nContent-Type: ")
+  r.append(kind)
+  r.append(b"\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n")
+  r.append(body)
+  r
+}
+
+// the request's path carries the right token: `<path>?k=<token> `
+fun allowed(req: &Bytes, path: &Bytes, token: &Bytes): Bool {
+  val at = path.len
+  if (!startsAt(req, 0u64, path) || req.len <= at + token.len) { return false }
+  var diff = 0u8
+  for (i in 0u64 until token.len) { diff = diff | (req[at + i] ^ token[i]) }
+  diff == 0u8 && req[at + token.len] == 32u8 && token.len >= 32u64
+}
+
+// the answer that turns the request into a WebSocket; empty when it does not ask for one
+fun upgrade(req: &Bytes): Bytes {
+  var r = Bytes()
+  val name = b"\r\nsec-websocket-key:"
+  val at = findText(req, name, 0u64)
+  if (at == req.len) { return r }
+  var key = Bytes()
+  var i = at + name.len
+  while (i < req.len && req[i] != 13u8) decreases (req.len - i) {
+    if (req[i] != 32u8) { key.push(req[i]) }
+    i = i + 1u64
+  }
+  key.append(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+  r.append(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+  r.append(base64(sha1(key)))
+  r.append(b"\r\n\r\n")
+  r
+}
+
+partial fun readFile(fs: &mut Fs, path: &Bytes): Bytes {
+  var all = Bytes()
+  val h = fs.open(path, 0u64)
+  if (h == 0u64) { return all }
+  var buf = Bytes.zeros(65536u64)
+  while (true) {
+    val n = fs.read(h, buf)
+    if (n == 0u64 || n >= netAgain) { break }
+    all.append(buf.sub(0u64, n))
+  }
+  fs.close(h)
+  all
+}
+
+// ---- the server ---------------------------------------------------------------------------
+
+partial fun main(io: Io): U8 {
+  val (out, err, inp, fs, clock, rng, net, args) = io
+  if (args.len() != 1u64) {
+    err.println(b"usage: sidecast PORT")
+    return 2u8
+  }
+  val page = readFile(fs, b"index.html")
+  var token = readFile(fs, b"token")
+  while (token.len > 0u64 && token[token.len - 1u64] <= 32u8) { token.truncate(token.len - 1u64) }
+  if (page.len == 0u64 || token.len < 32u64) {
+    err.println(b"sidecast: index.html or token (32 characters or more) is missing")
+    return 1u8
+  }
+  val web = net.listen(decimal(args.bytes(0)))
+  val videoL = net.listenUnix(fs, b"video.sock")
+  val camL = net.listenUnix(fs, b"cam.sock")
+  val audioL = net.listenUnix(fs, b"audio.sock")
+  val p = net.poller()
+  if (web == 0u64 || videoL == 0u64 || camL == 0u64 || audioL == 0u64 || p == 0u64) {
+    err.println(b"sidecast: cannot listen")
+    return 1u8
+  }
+  net.watch(p, web, 1u64)
+  net.watch(p, videoL, 1u64)
+  net.watch(p, camL, 1u64)
+  net.watch(p, audioL, 1u64)
+  net.trapSignals()
+  err.println(b"sidecast: ready")
+
+  var buf = Bytes.zeros(262144u64)
+  var evs = Bytes.zeros(16u64 * 32u64)
+  var pend = Map<U64, Bytes>()          // bytes received from browsers and not handled yet
+  var viewer = Queue(0u64, Bytes())     // the browser that shows the screen
+  var needKey = true                    // it cannot decode before the next key frame
+  var video = 0u64                      // ffmpeg, sending the screen
+  var vbuf = Bytes()
+  var vhead = true                      // the FLV file header is still to come
+  var config = Bytes()                  // the last decoder configuration, as a message
+  var audio = 0u64                      // ffmpeg, sending the sound
+  var abuf = Bytes()                    // the start of a sample pair
+  var cam = 0u64                        // the browser that sends its camera
+  var camMsg = Bytes()
+  var sink = Queue(0u64, Bytes())       // ffmpeg, taking the camera
+  var sinkKey = true
+
+  while (net.stopped() == 0u64) {
+    val n = net.wait(p, evs, 1000u64)
+    val count = if (n == fsFail) { 0u64 } else { n }
+    for (k in 0u64 until count) {
+      val h = evs.loadLe64(16u64 * k)
+      val fl = evs.loadLe64(16u64 * k + 8u64)
+      if (h == web) {
+        while (true) {
+          val c = net.acceptNonBlock(web)
+          if (c == 0u64 || c >= netAgain) { break }
+          net.watch(p, c, 1u64)
+          pend.set(c, Bytes())
+        }
+      } else if (h == videoL) {
+        val c = net.acceptNonBlock(videoL)
+        if (c != 0u64 && c < netAgain) {
+          if (video != 0u64) { net.close(video) }
+          video = c
+          vbuf.clear()
+          vhead = true
+          needKey = true
+          net.watch(p, c, 1u64)
+          err.println(b"sidecast: screen source connected")
+        }
+      } else if (h == audioL) {
+        val c = net.acceptNonBlock(audioL)
+        if (c != 0u64 && c < netAgain) {
+          if (audio != 0u64) { net.close(audio) }
+          audio = c
+          abuf.clear()
+          net.watch(p, c, 1u64)
+        }
+      } else if (h == audio) {
+        val r = net.recv(h, buf)
+        if (r == 0u64 || r == fsFail) {
+          net.close(h)
+          audio = 0u64
+        } else if (r != netAgain) {
+          abuf.append(buf.sub(0u64, r))
+          val whole = abuf.len - abuf.len % 4u64   // 16-bit stereo
+          // late sound is worth nothing: a browser that lags gets a gap
+          if (whole > 0u64 && viewer.h != 0u64 && viewer.buf.len < 200000u64) {
+            frameHead(viewer.buf, 2u8, whole + 5u64)
+            viewer.buf.push(3u8)
+            putBe(viewer.buf, 0u64, 4u64)
+            viewer.buf.append(abuf.sub(0u64, whole))
+            if (!drain(net, p, viewer)) {
+              pend.remove(viewer.h)
+              net.close(viewer.h)
+              viewer.reset(0u64)
+            }
+          }
+          dropFront(abuf, whole)
+        }
+      } else if (h == camL) {
+        val c = net.acceptNonBlock(camL)
+        if (c != 0u64 && c < netAgain) {
+          if (sink.h != 0u64) { net.close(sink.h) }
+          sink.reset(c)
+          sinkKey = true
+          net.watch(p, c, 1u64)
+        }
+      } else if (h == video) {
+        val r = net.recv(h, buf)
+        if (r == 0u64 || r == fsFail) {
+          net.close(h)
+          video = 0u64
+          err.println(b"sidecast: screen source gone")
+        } else if (r != netAgain) {
+          vbuf.append(buf.sub(0u64, r))
+          var at = 0u64
+          if (vhead && vbuf.len >= 13u64) {
+            vhead = false
+            at = 13u64
+          }
+          while (!vhead && fits(at, 11u64, 4u64, vbuf.len)) {
+            val size = be(vbuf, at + 1u64, 3u64)
+            if (!fits(at, 11u64, size + 4u64, vbuf.len)) { break }
+            val d = at + 11u64
+            // a video tag with H.264: frame type and codec, packet type, 3 bytes of offset
+            if (vbuf[at] == 9u8 && size > 5u64 && vbuf[d] & 15u8 == 7u8 && vbuf[d + 1u64] < 2u8) {
+              val key = vbuf[d] >> 4 == 1u8
+              val setup = vbuf[d + 1u64] == 0u8
+              val ms = be(vbuf, at + 4u64, 3u64) | (vbuf[at + 7u64].toU64() << 24)
+              var m = Bytes()
+              frameHead(m, 2u8, size)
+              m.push(if (setup) { 0u8 } else if (key) { 1u8 } else { 2u8 })
+              putBe(m, ms, 4u64)
+              m.append(vbuf.sub(d + 5u64, size - 5u64))
+              if (setup) { config = m.share() }
+              if (viewer.h != 0u64) {
+                // a browser that lags gets no backlog: it goes on at the next key frame
+                if (viewer.buf.len > 3000000u64) { needKey = true }
+                if (setup) { viewer.buf.append(m) }
+                else if (key && viewer.buf.len <= 3000000u64) {
+                  needKey = false
+                  viewer.buf.append(m)
+                } else if (!needKey) { viewer.buf.append(m) }
+              }
+            }
+            at = at + 11u64 + size + 4u64
+          }
+          dropFront(vbuf, at)
+          if (!drain(net, p, viewer)) {
+            pend.remove(viewer.h)
+            net.close(viewer.h)
+            viewer.reset(0u64)
+          }
+        }
+      } else if (h == sink.h) {
+        var gone = false
+        if (fl & 1u64 != 0u64) {
+          val r = net.recv(h, buf)
+          if (r == 0u64 || r == fsFail) { gone = true }
+        }
+        if (!gone && fl & 2u64 != 0u64 && !drain(net, p, sink)) { gone = true }
+        if (gone) {
+          net.close(h)
+          sink.reset(0u64)
+        }
+      } else if (pend.contains(h)) {
+        var b = pend.remove(h) ?: Bytes()
+        var gone = false
+        if (h == viewer.h && fl & 2u64 != 0u64 && !drain(net, p, viewer)) { gone = true }
+        if (!gone && fl & 13u64 != 0u64) {
+          val r = net.recv(h, buf)
+          if (r == 0u64 || r == fsFail) { gone = true }
+          else if (r != netAgain) { b.append(buf.sub(0u64, r)) }
+        }
+        if (!gone && h != viewer.h && h != cam) {
+          val end = findText(b, b"\r\n\r\n", 0u64)
+          if (end < b.len) {
+            var req = Bytes()
+            req.append(b.sub(0u64, end + 2u64))
+            dropFront(b, end + 4u64)
+            val hello = upgrade(req)
+            val asViewer = allowed(req, b"GET /ws?k=", token)
+            val asCam = allowed(req, b"GET /cam?k=", token)
+            if (hello.len > 0u64 && asViewer) {
+              if (viewer.h != 0u64) {
+                pend.remove(viewer.h)
+                net.close(viewer.h)
+              }
+              viewer.reset(h)
+              viewer.buf.append(hello)
+              viewer.buf.append(config)
+              needKey = true
+              if (!drain(net, p, viewer)) { gone = true }
+              err.println(b"sidecast: viewer connected")
+            } else if (hello.len > 0u64 && asCam) {
+              if (cam != 0u64) {
+                pend.remove(cam)
+                net.close(cam)
+              }
+              // ffmpeg starts over with the new camera's stream, unless it had none yet
+              if (sink.h != 0u64 && !sinkKey) {
+                net.close(sink.h)
+                sink.reset(0u64)
+              }
+              cam = h
+              camMsg.clear()
+              sinkKey = true
+              sendNow(net, h, hello)
+              err.println(b"sidecast: camera connected")
+            } else {
+              if (startsAt(req, 0u64, b"GET / ")) {
+                sendNow(net, h, reply(b"200 OK", b"text/html; charset=utf-8", page))
+              } else if (hello.len > 0u64) {
+                sendNow(net, h, reply(b"403 Forbidden", b"text/plain", b"wrong token\n"))
+              } else {
+                sendNow(net, h, reply(b"404 Not Found", b"text/plain", b"not found\n"))
+              }
+              gone = true
+            }
+          } else if (b.len > 16384u64) { gone = true }
+        }
+        if (!gone && (h == viewer.h || h == cam)) {
+          var at = 0u64
+          while (!gone && fits(at, 2u64, 0u64, b.len)) {
+            val op = b[at] & 15u8
+            val fin = b[at] & 128u8 != 0u8
+            val short = (b[at + 1u64] & 127u8).toU64()
+            val ext = if (short == 126u64) { 2u64 } else if (short == 127u64) { 8u64 } else { 0u64 }
+            if (b[at + 1u64] & 128u8 == 0u8) {   // browsers mask every frame
+              gone = true
+              break
+            }
+            if (!fits(at, 6u64 + ext, 0u64, b.len)) { break }
+            val len = if (ext == 0u64) { short } else { be(b, at + 2u64, ext) }
+            if (len > maxFrame) {
+              gone = true
+              break
+            }
+            if (!fits(at, 6u64 + ext, len, b.len)) { break }
+            val mask = at + 2u64 + ext
+            val body = mask + 4u64
+            if (op == 8u8) { gone = true }
+            else if (op == 9u8 && h == viewer.h && len < 126u64) {
+              frameHead(viewer.buf, 10u8, len)
+              for (i in 0u64 until len) { viewer.buf.push(b[body + i] ^ b[mask + (i & 3u64)]) }
+              if (!drain(net, p, viewer)) { gone = true }
+            } else if (h == cam && op <= 2u8) {
+              if (camMsg.len + len > maxFrame) {
+                gone = true
+                break
+              }
+              for (i in 0u64 until len) { camMsg.push(b[body + i] ^ b[mask + (i & 3u64)]) }
+              if (fin) {
+                // the first byte: 1 for a key frame, else 0
+                if (sink.h != 0u64 && camMsg.len > 1u64) {
+                  if (sink.buf.len > 3000000u64) { sinkKey = true }
+                  else if (camMsg[0] == 1u8) { sinkKey = false }
+                  if (!sinkKey) { sink.buf.append(camMsg.sub(1u64, camMsg.len - 1u64)) }
+                  if (!drain(net, p, sink)) {
+                    net.close(sink.h)
+                    sink.reset(0u64)
+                  }
+                }
+                camMsg.clear()
+              }
+            }
+            at = body + len
+          }
+          dropFront(b, at)
+        }
+        if (gone) {
+          if (h == viewer.h) {
+            viewer.reset(0u64)
+            err.println(b"sidecast: viewer gone")
+          }
+          if (h == cam) {
+            cam = 0u64
+            // the end of its input lets ffmpeg release the virtual camera
+            if (sink.h != 0u64) {
+              net.close(sink.h)
+              sink.reset(0u64)
+            }
+            err.println(b"sidecast: camera gone")
+          }
+          net.close(h)
+        } else { pend.set(h, b) }
+      }
+    }
+  }
+  fs.remove(b"video.sock")
+  fs.remove(b"cam.sock")
+  fs.remove(b"audio.sock")
+  0u8
+}

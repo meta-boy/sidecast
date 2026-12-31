@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>sidecast</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; font: 14px system-ui, sans-serif; overflow: hidden }
+  canvas { width: 100vw; height: 100vh; object-fit: contain; display: block }
+  #bar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; gap: 8px; align-items: center;
+    padding: 8px 12px; background: #1c1c1ee6; border-radius: 10px; transition: opacity .3s }
+  #bar.hide { opacity: 0; pointer-events: none }
+  body.idle { cursor: none }
+  button { font: inherit; color: #fff; background: #3a3a3c; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer }
+  button.on { background: #c0392b }
+  #say { min-width: 9em }
+</style>
+<canvas id="screen"></canvas>
+<div id="bar"><span id="say" role="status">Connecting…</span>
+  <button id="sound">Sound on</button><button id="cam">Share camera</button><button id="full">Full screen</button></div>
+<script>
+const $ = id => document.getElementById(id)
+const canvas = $('screen'), ctx = canvas.getContext('2d', { alpha: false, desynchronized: true })
+const say = t => { $('say').textContent = t; wake() }
+let hideAt
+function wake() {
+  $('bar').classList.remove('hide'); document.body.classList.remove('idle'); clearTimeout(hideAt)
+  hideAt = setTimeout(() => { $('bar').classList.add('hide'); document.body.classList.add('idle') }, 3000)
+}
+addEventListener('mousemove', wake); addEventListener('keydown', wake)
+
+// the token comes once in the address, after #k=, and is remembered
+const given = new URLSearchParams(location.hash.slice(1)).get('k')
+if (given) { localStorage.setItem('k', given); history.replaceState(null, '', '/') }
+const token = given || localStorage.getItem('k') || ''
+const at = path => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}?k=${encodeURIComponent(token)}`
+const stats = window.stats = { frames: 0, camFrames: 0, error: '', late: [], sound: 0 }
+// with window.measure set, how old each frame is when drawn (the grabber's SIDECAST_STAMP blocks)
+function age() {
+  const d = ctx.getImageData(0, 8, 512, 1).data; let ms = 0
+  for (let b = 31; b >= 0; b--) ms = ms * 2 + (d[(b * 16 + 8) * 4] > 127 ? 1 : 0)
+  stats.late.push((Date.now() % 4294967296) - ms)
+}
+
+// ---- the screen
+let decoder, wantKey = true, setup
+function configure(avcc) {
+  setup = avcc
+  const codec = 'avc1.' + [...avcc.subarray(1, 4)].map(x => x.toString(16).padStart(2, '0')).join('')
+  if (decoder && decoder.state !== 'closed') decoder.close()
+  decoder = new VideoDecoder({
+    output(f) {
+      if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) { canvas.width = f.displayWidth; canvas.height = f.displayHeight }
+      ctx.drawImage(f, 0, 0); f.close(); stats.frames++; if (window.measure) age()
+    },
+    error(e) { stats.error = String(e); console.error(e); setTimeout(() => setup && configure(setup), 500) }
+  })
+  decoder.configure({ codec, description: avcc, optimizeForLatency: true })
+  wantKey = true
+}
+function connect() {
+  const ws = new WebSocket(at('/ws'))
+  let opened = false
+  ws.binaryType = 'arraybuffer'
+  ws.onopen = () => { opened = true; say('Connected') }
+  ws.onmessage = e => {
+    const m = new Uint8Array(e.data), type = m[0], ms = new DataView(e.data).getUint32(1)
+    if (type === 3) return play(e.data)
+    if (type === 0) return configure(m.slice(5))
+    if (!decoder || decoder.state !== 'configured') return
+    if (decoder.decodeQueueSize > 8) wantKey = true
+    if (wantKey && (type !== 1 || decoder.decodeQueueSize > 8)) return
+    wantKey = false
+    decoder.decode(new EncodedVideoChunk({ type: type === 1 ? 'key' : 'delta', timestamp: ms * 1000, data: m.subarray(5) }))
+  }
+  ws.onclose = () => { say(opened ? 'Reconnecting…' : 'Cannot connect. Is sidecast running, and is the link current?'); setTimeout(connect, 1500) }
+}
+
+// ---- the sound: 48 kHz 16-bit stereo, kept 20 to 80 ms ahead
+const worklet = `registerProcessor('pcm', class extends AudioWorkletProcessor {
+  constructor() { super(); this.q = []; this.n = 0; this.at = 0; this.on = false
+    this.port.onmessage = e => { const a = new Int16Array(e.data, 5 + 3); this.q.push(a); this.n += a.length / 2
+      if (this.n > 3840) while (this.n > 1920 && this.q.length > 1) { this.n -= this.q.shift().length / 2 - this.at; this.at = 0 } } }
+  process(_, [out]) {
+    if (!this.on && this.n < 960) return true
+    this.on = true
+    for (let i = 0; i < out[0].length; i++) {
+      if (!this.q.length) { this.on = false; break }
+      const a = this.q[0]; out[0][i] = a[2 * this.at] / 32768; out[1][i] = a[2 * this.at + 1] / 32768; this.n--
+      if (++this.at * 2 >= a.length) { this.q.shift(); this.at = 0 }
+    }
+    return true
+  } })`
+let sound
+function play(data) {
+  if (!sound) return
+  // samples start at byte 5; the typed array in the worklet needs an even offset
+  const b = new ArrayBuffer(data.byteLength + 3); new Uint8Array(b, 8).set(new Uint8Array(data, 5)); sound.node.port.postMessage(b, [b])
+}
+$('sound').onclick = async () => {
+  if (sound) { sound.ctx.close(); sound = null; $('sound').textContent = 'Sound on'; return }
+  const c = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
+  await c.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: 'text/javascript' })))
+  const node = new AudioWorkletNode(c, 'pcm', { numberOfInputs: 0, outputChannelCount: [2] }), meter = c.createAnalyser()
+  node.connect(meter).connect(c.destination); await c.resume()
+  sound = { ctx: c, node }
+  stats.level = () => { const f = new Float32Array(2048); meter.getFloatTimeDomainData(f); return Math.max(...f.map(Math.abs)) }
+  $('sound').textContent = 'Sound off'
+}
+
+// ---- the camera
+let camera
+async function startCamera() {
+  const media = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } } })
+  const track = media.getVideoTracks()[0], c = camera = { media, live: true }
+  const ws = c.ws = new WebSocket(at('/cam'))
+  ws.binaryType = 'arraybuffer'
+  ws.onclose = () => stopCamera(c, c.live ? 'Camera disconnected' : '')
+  await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(new Error('the server refused the camera')) })
+  let n = 0, w = 0, h = 0
+  const enc = c.enc = new VideoEncoder({
+    output(chunk) {
+      const m = new Uint8Array(1 + chunk.byteLength)
+      m[0] = chunk.type === 'key' ? 1 : 0
+      chunk.copyTo(m.subarray(1))
+      if (ws.readyState === 1) { ws.send(m); stats.camFrames++ }
+    },
+    error(e) { stats.error = String(e); stopCamera(c, 'Camera encoder: ' + e.message) }
+  })
+  const take = f => {
+    if (!c.live || enc.state === 'closed') return f.close()
+    const fw = f.displayWidth & ~1, fh = f.displayHeight & ~1
+    if (fw !== w || fh !== h) {
+      w = fw; h = fh; n = 0
+      enc.configure({ codec: 'avc1.42e028', width: w, height: h, bitrate: 5e6, framerate: 30, latencyMode: 'realtime', avc: { format: 'annexb' } })
+    }
+    if (enc.encodeQueueSize < 3 && ws.bufferedAmount < 1e6) enc.encode(f, { keyFrame: n++ % 30 === 0 })
+    f.close()
+  }
+  track.onended = () => stopCamera(c, 'Camera stopped')
+  $('cam').textContent = 'Stop camera'; $('cam').classList.add('on'); say('Camera is live')
+  if (window.MediaStreamTrackProcessor) {
+    // keeps going while this tab is in the background
+    const r = new MediaStreamTrackProcessor({ track }).readable.getReader()
+    ;(async () => { for (;;) { const { value, done } = await r.read(); if (done) return; take(value) } })()
+  } else {
+    const v = c.video = document.createElement('video')
+    v.muted = v.playsInline = true; v.srcObject = media; await v.play()
+    const next = (now) => { if (!c.live) return; take(new VideoFrame(v, { timestamp: Math.round(now * 1000) })); v.requestVideoFrameCallback(next) }
+    v.requestVideoFrameCallback(next)
+  }
+}
+function stopCamera(c, why) {
+  if (!c || !c.live) return
+  c.live = false
+  c.media.getTracks().forEach(t => t.stop())
+  if (c.enc && c.enc.state !== 'closed') c.enc.close()
+  c.ws.close()
+  if (camera === c) { camera = null; $('cam').textContent = 'Share camera'; $('cam').classList.remove('on') }
+  if (why) say(why)
+}
+$('cam').onclick = async () => {
+  if (camera) return stopCamera(camera, 'Camera off')
+  $('cam').disabled = true
+  try { await startCamera() } catch (e) { stats.error = String(e); stopCamera(camera, ''); say('Camera: ' + e.message) }
+  $('cam').disabled = false
+}
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
+
+const awake = () => { if (navigator.wakeLock && !document.hidden) navigator.wakeLock.request('screen').catch(() => {}) }
+document.addEventListener('visibilitychange', awake); awake()
+if (!window.VideoDecoder) say('This page needs its https address and a current Chrome or Safari')
+else if (!token) say('Open the full link from "sidecast url"')
+else connect()
+</script>
+</html>
