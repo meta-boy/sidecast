@@ -1,6 +1,7 @@
 #!/bin/bash
 # sidecast: a virtual monitor of this laptop in the Mac's browser, and the Mac's camera here
 #   sidecast start | stop | status | url | log
+#   sidecast doctor    checks what is needed and what is missing
 #   sidecast usb <user on the Mac>    once: lets sidecast reach the Mac over a USB cable
 #   sidecast place left | right | above | below | XxY    where the monitor is (remembered)
 set -u
@@ -101,10 +102,16 @@ usb_loop() {
   done
 }
 screen_loop() {
-  local size
+  local size failed=0
   while :; do
     size=$(mode_now)
     [ -n "$size" ] || { sleep 0.3; continue; }
+    # all on the GPU if that works here, otherwise through memory and ffmpeg
+    if [ -x "$HERE/build/sidecast-screen" ] && [ "$failed" -lt 3 ]; then
+      SIDECAST_CONTROL=$RUN/grab.sock "$HERE/build/sidecast-screen" "$OUTPUT" "$FPS" "$((${BITRATE%M} * 1000))" "$GPU" "$RUN/video.sock"
+      if [ $? = 4 ]; then failed=$((failed + 1)); [ $failed = 3 ] && echo "screen: using the slower path through memory"; else failed=0; fi
+      sleep 0.3; continue
+    fi
     SIDECAST_CONTROL=$RUN/grab.sock "$HERE/build/sidecast-grab" "$OUTPUT" "$FPS" |
       ffmpeg -hide_banner -loglevel warning -nostats -probesize 32 -analyzeduration 0 -vaapi_device "$GPU" \
         -f rawvideo -pixel_format bgr0 -video_size "$size" -framerate "$FPS" -i pipe:0 \
@@ -140,7 +147,7 @@ cam_loop() {
 case "${1:-}" in
   start)
     systemctl --user is-active -q sidecast && { echo "Already running."; url; exit; }
-    [ -x "$HERE/build/sidecast" ] && [ -x "$HERE/build/sidecast-grab" ] || { echo "Build it first: $HERE/build.sh" >&2; exit 1; }
+    [ -x "$HERE/build/sidecast" ] && [ -x "$HERE/build/sidecast-grab" ] || { echo "Not built. Run install.sh" >&2; exit 1; }
     systemctl --user reset-failed sidecast 2>/dev/null
     systemd-run --user --quiet --collect --unit=sidecast -E WAYLAND_DISPLAY -E HYPRLAND_INSTANCE_SIGNATURE \
       -p ExecStopPost="$HERE/sidecast cleanup" -- "$HERE/sidecast" run || exit 1
@@ -168,7 +175,17 @@ case "${1:-}" in
   stop) systemctl --user stop sidecast && echo "Stopped." ;;
   usb)
     [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || { echo "usage: sidecast usb <user name on the Mac>   (\"whoami\" there)"; exit 2; }
-    peer=$(usb_peer) || { echo "No Mac on a USB cable." >&2; exit 1; }
+    peer=$(usb_peer) || { echo "No Mac on a USB cable. It needs a cable that carries data, and the Mac awake and unlocked." >&2; exit 1; }
+    # without a profile NetworkManager waits for an address and then takes the link down
+    if command -v nmcli >/dev/null && ! nmcli -g NAME connection show | grep -qx sidecast-usb; then
+      nmcli connection add type ethernet con-name sidecast-usb ifname '*' match.driver cdc_ncm match.interface-name "${peer#*%}" \
+        connection.autoconnect-priority 100 connection.multi-connect multiple ipv4.method link-local ipv4.never-default yes \
+        ipv6.method link-local ipv6.never-default yes >/dev/null
+      # the name changes with the port and speed: match every USB network of this kind
+      nmcli connection modify sidecast-usb match.interface-name 'en*u*'
+      nmcli -w 8 connection up sidecast-usb ifname "${peer#*%}" >/dev/null; sleep 2
+      peer=$(usb_peer) || { echo "The link did not come back; unplug the cable, plug it in and try again." >&2; exit 1; }
+    fi
     mkdir -p "$CONF"
     [ -f "$CONF/usb_key" ] || ssh-keygen -q -t ed25519 -N "" -C sidecast-usb -f "$CONF/usb_key"
     # the key may only open this one tunnel: no shell, no files
@@ -183,6 +200,24 @@ case "${1:-}" in
     systemctl --user is-active -q sidecast && "$HERE/sidecast" stop
     "$HERE/sidecast" start >/dev/null && sleep 3
     echo "On the Mac open the app Sidecast (in Applications in your home folder; it fills the notch area too),"; echo "or in Chrome: $link" ;;
+  doctor)
+    bad=0
+    ok() { echo "  ok    $1"; }
+    no() { echo "  FAIL  $1"; echo "        $2"; bad=1; }
+    hint() { echo "  -     $1"; }
+    if v=$(hyprctl version 2>/dev/null | sed -n '1s/^Hyprland \([^ ]*\).*/\1/p') && [ -n "$v" ]; then ok "Hyprland $v"
+      [ "$(hyprctl eval 'return 1' 2>&1 | head -c 2)" = ok ] && ok "Hyprland takes Lua settings" || no "Hyprland does not take Lua settings" "sidecast needs a Hyprland with \"hyprctl eval\" (tested with 0.57)."
+    else no "Hyprland is not running" "Run this inside a Hyprland session."; fi
+    first=$(hyprctl monitors -j 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)[0]["name"])' 2>/dev/null)
+    [ "$(timeout 2 "$HERE/build/sidecast-grab" "$first" 5 2>/dev/null | head -c 1000 | wc -c)" = 1000 ] && ok "screen capture" || no "screen capture does not work" "Try: $HERE/build/sidecast-grab $first 5 | wc -c"
+    if ffmpeg -loglevel error -vaapi_device "$GPU" -f lavfi -i color=s=1920x1200 -frames:v 3 -vf format=nv12,hwupload -c:v h264_vaapi -f null - 2>/dev/null; then ok "hardware H.264 on $GPU"
+    else no "no hardware H.264 on $GPU" "Install your GPU's VA-API driver, or set GPU=/dev/dri/renderD129 in $CONF/config."; fi
+    pactl info >/dev/null 2>&1 && ok "sound" || no "no PulseAudio or PipeWire" "Install pipewire-pulse, or set AUDIO=off in $CONF/config."
+    if peer=$(usb_peer); then ok "Mac on USB"; [ -s "$CONF/usb_user" ] || hint "not set up yet: sidecast usb <user name on the Mac>"
+    else hint "no Mac on a USB cable"; fi
+    if command -v tailscale >/dev/null; then tailscale serve status 2>/dev/null | grep -q "127.0.0.1:$PORT" && ok "shared over Tailscale" || hint "not shared over Tailscale (sudo tailscale serve --bg $PORT)"; fi
+    find_cam >/dev/null && ok "virtual camera" || hint "no virtual camera \"$CAM_NAME\" (optional, see the README)"
+    exit $bad ;;
   place)
     case "${2:-}" in
       left|right) pos=auto-center-$2 ;;
@@ -196,5 +231,5 @@ case "${1:-}" in
   status) systemctl --user is-active sidecast; find_cam || echo "no virtual camera" ;;
   log) journalctl --user -u sidecast -n "${2:-40}" --no-pager -o cat ;;
   url) url ;;
-  *) echo "usage: sidecast start|stop|status|url|log|place|usb"; exit 2 ;;
+  *) echo "usage: sidecast start|stop|status|url|log|place|usb|doctor"; exit 2 ;;
 esac

@@ -2,7 +2,7 @@
 # builds build/sidecast-grab (C) and build/sidecast (CleverLang 0.5.0), and proves the server's laws
 set -eu
 cd "$(dirname "$0")"
-CLEVER=${CLEVER:-$PWD/.toolchain/bin/clever}
+[ -n "${CLEVER:-}" ] || { ./fetch-compiler.sh; CLEVER=$PWD/.toolchain/bin/clever; }
 mkdir -p build
 capture/build.sh
 "$CLEVER" exe src/sidecast.clvr -o build/sidecast --sandbox

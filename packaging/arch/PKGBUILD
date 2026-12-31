@@ -1,0 +1,32 @@
+# cd packaging/arch && makepkg -si
+pkgname=sidecast
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Extend a Hyprland desktop's screen and sound to a Mac, over USB or the network"
+arch=(x86_64)
+url=https://github.com/meta-boy/sidecast
+license=(custom)
+depends=(hyprland ffmpeg libpulse python openssh wayland libdrm mesa curl iputils iproute2 systemd)
+makedepends=(git wayland-protocols)
+optdepends=('networkmanager: keeps the USB link up'
+            'tailscale: use without a cable'
+            'awww: the wallpaper on the virtual monitor'
+            'intel-media-driver: hardware encoding on Intel'
+            'v4l2loopback-dkms: the Mac camera as a webcam')
+options=(!strip !debug)
+_clever=0.5.0
+source=("git+ssh://git@github.com/meta-boy/sidecast.git#tag=v$pkgver"
+        "https://github.com/cleverlang/cleverlang/releases/download/v$_clever/clever-$_clever-linux-x86_64.tar.gz")
+sha256sums=(SKIP
+            19fba207bed45fab9a80e4d573b0955dfcc1f8954158eecbf71b9d82d3e7084c)
+build() {
+  cd sidecast
+  CLEVER="$srcdir/clever-$_clever-linux-x86_64/bin/clever" ./build.sh
+}
+package() {
+  cd sidecast
+  ./copy.sh "$pkgdir/usr/lib/sidecast"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/sidecast/sidecast "$pkgdir/usr/bin/sidecast"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/sidecast/README.md"
+}
