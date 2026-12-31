@@ -2,7 +2,8 @@
 // and sound (raw samples over `audio.sock`) to one browser over a WebSocket, and that browser's
 // camera (H.264) to ffmpeg over `cam.sock`.
 // It listens on loopback only and sees no files but those below CLEVER_ROOT: `index.html`,
-// `token` and the three sockets.
+// `token`, `size` and the four sockets. The browser confirms every frame; while too many are on their
+// way, the grabber (on `grab.sock`) holds back, so a slow network gets fewer frames, not older ones.
 
 // ---- bytes ------------------------------------------------------------------------------
 
@@ -243,6 +244,33 @@ partial fun readFile(fs: &mut Fs, path: &Bytes): Bytes {
   all
 }
 
+// `<width>x<height>` with both from 640 to 3840: the shape the browser wants
+fun goodSize(b: &Bytes): Bool {
+  var w = 0u64
+  var h = 0u64
+  var xs = 0u64
+  if (b.len < 7u64 || b.len > 9u64) { return false }
+  for (i in 0u64 until b.len) {
+    val c = b[i]
+    if (c == 120u8) { xs = xs + 1u64 }
+    else if (c < 48u8 || c > 57u8) { return false }
+    else if (xs == 0u64) { w = w * 10u64 + (c - 48u8).toU64() }
+    else { h = h * 10u64 + (c - 48u8).toU64() }
+  }
+  xs == 1u64 && w >= 640u64 && w <= 3840u64 && h >= 640u64 && h <= 3840u64
+}
+
+// how many frames may be on their way before the grabber waits
+const maxFlight: U64 = 4u64
+
+// tells the grabber to go on (`r`) or to wait (`p`), when that changed
+fun steer(net: &mut Net, grab: U64, held: &mut Bool, hold: Bool) {
+  if (grab != 0u64 && hold != held) {
+    net.send(grab, if (hold) { b"p" } else { b"r" })
+    held = hold
+  }
+}
+
 // ---- the server ---------------------------------------------------------------------------
 
 partial fun main(io: Io): U8 {
@@ -262,8 +290,9 @@ partial fun main(io: Io): U8 {
   val videoL = net.listenUnix(fs, b"video.sock")
   val camL = net.listenUnix(fs, b"cam.sock")
   val audioL = net.listenUnix(fs, b"audio.sock")
+  val grabL = net.listenUnix(fs, b"grab.sock")
   val p = net.poller()
-  if (web == 0u64 || videoL == 0u64 || camL == 0u64 || audioL == 0u64 || p == 0u64) {
+  if (web == 0u64 || videoL == 0u64 || camL == 0u64 || audioL == 0u64 || grabL == 0u64 || p == 0u64) {
     err.println(b"sidecast: cannot listen")
     return 1u8
   }
@@ -271,6 +300,7 @@ partial fun main(io: Io): U8 {
   net.watch(p, videoL, 1u64)
   net.watch(p, camL, 1u64)
   net.watch(p, audioL, 1u64)
+  net.watch(p, grabL, 1u64)
   net.trapSignals()
   err.println(b"sidecast: ready")
 
@@ -285,6 +315,15 @@ partial fun main(io: Io): U8 {
   var config = Bytes()                  // the last decoder configuration, as a message
   var audio = 0u64                      // ffmpeg, sending the sound
   var abuf = Bytes()                    // the start of a sample pair
+  var grab = 0u64                       // the grabber's control connection
+  var held = false                      // it was told to wait
+  var flight = 0u64                     // frames sent and not confirmed
+  var confirms = false                  // the browser confirms frames (an old page does not)
+  var used = false                      // the encoder's stream has begun: a new viewer needs a new one
+  var acks = 0u64                       // since `since`: confirmed frames, and their delays in ms
+  var total = 0u64
+  var worst = 0u64
+  var since = 0u64
   var cam = 0u64                        // the browser that sends its camera
   var camMsg = Bytes()
   var sink = Queue(0u64, Bytes())       // ffmpeg, taking the camera
@@ -310,9 +349,24 @@ partial fun main(io: Io): U8 {
           video = c
           vbuf.clear()
           vhead = true
+          used = false
           needKey = true
           net.watch(p, c, 1u64)
           err.println(b"sidecast: screen source connected")
+        }
+      } else if (h == grabL) {
+        val c = net.acceptNonBlock(grabL)
+        if (c != 0u64 && c < netAgain) {
+          if (grab != 0u64) { net.close(grab) }
+          grab = c
+          held = false
+          net.watch(p, c, 1u64)
+        }
+      } else if (h == grab) {
+        val r = net.recv(h, buf)
+        if (r == 0u64 || r == fsFail) {
+          net.close(h)
+          grab = 0u64
         }
       } else if (h == audioL) {
         val c = net.acceptNonBlock(audioL)
@@ -373,7 +427,9 @@ partial fun main(io: Io): U8 {
             if (vbuf[at] == 9u8 && size > 5u64 && vbuf[d] & 15u8 == 7u8 && vbuf[d + 1u64] < 2u8) {
               val key = vbuf[d] >> 4 == 1u8
               val setup = vbuf[d + 1u64] == 0u8
-              val ms = be(vbuf, at + 4u64, 3u64) | (vbuf[at + 7u64].toU64() << 24)
+              if (!setup) { used = true }
+              val ms = (clock.now() / 1000000u64) & 0xFFFFFFFFu64
+              val before = viewer.buf.len
               var m = Bytes()
               frameHead(m, 2u8, size)
               m.push(if (setup) { 0u8 } else if (key) { 1u8 } else { 2u8 })
@@ -388,6 +444,7 @@ partial fun main(io: Io): U8 {
                   needKey = false
                   viewer.buf.append(m)
                 } else if (!needKey) { viewer.buf.append(m) }
+                if (!setup && viewer.buf.len != before) { flight = flight + 1u64 }
               }
             }
             at = at + 11u64 + size + 4u64
@@ -430,6 +487,11 @@ partial fun main(io: Io): U8 {
             val asCam = allowed(req, b"GET /cam?k=", token)
             if (hello.len > 0u64 && asViewer) {
               if (viewer.h != 0u64) {
+                // close code 4001: replaced, so that page does not come back by itself
+                frameHead(viewer.buf, 8u8, 2u64)
+                putBe(viewer.buf, 4001u64, 2u64)
+                drain(net, p, viewer)
+                net.shutdown(viewer.h)
                 pend.remove(viewer.h)
                 net.close(viewer.h)
               }
@@ -437,6 +499,18 @@ partial fun main(io: Io): U8 {
               viewer.buf.append(hello)
               viewer.buf.append(config)
               needKey = true
+              flight = 0u64
+              confirms = false
+              acks = 0u64
+              total = 0u64
+              worst = 0u64
+              since = clock.now()
+              // the encoder starts over, so the picture is there at once and not at the next key frame
+              if (used && video != 0u64) {
+                net.close(video)
+                video = 0u64
+                used = false
+              }
               if (!drain(net, p, viewer)) { gone = true }
               err.println(b"sidecast: viewer connected")
             } else if (hello.len > 0u64 && asCam) {
@@ -491,6 +565,42 @@ partial fun main(io: Io): U8 {
               frameHead(viewer.buf, 10u8, len)
               for (i in 0u64 until len) { viewer.buf.push(b[body + i] ^ b[mask + (i & 3u64)]) }
               if (!drain(net, p, viewer)) { gone = true }
+            } else if (op == 2u8 && fin && h == viewer.h && len == 4u64) {
+              var sent = 0u64
+              for (i in 0u64 until 4u64) { sent = (sent << 8) | (b[body + i] ^ b[mask + i]).toU64() }
+              val now = clock.now()
+              val delay = ((now / 1000000u64) -% sent) & 0xFFFFFFFFu64
+              confirms = true
+              if (flight > 0u64) { flight = flight - 1u64 }
+              if (delay < 60000u64) {
+                acks = acks + 1u64
+                total = total + delay
+                if (delay > worst) { worst = delay }
+              }
+              if (now - since > 10000000000u64 && acks > 0u64) {
+                err.write(b"sidecast: round trip in ms, mean ")
+                err.printU64(total / acks)
+                err.write(b"sidecast:   worst ")
+                err.printU64(worst)
+                err.write(b"sidecast:   frames in 10 s ")
+                err.printU64(acks)
+                acks = 0u64
+                total = 0u64
+                worst = 0u64
+                since = now
+              }
+            } else if (op == 1u8 && fin && h == viewer.h && len < 16u64) {
+              var size = Bytes()
+              for (i in 0u64 until len) { size.push(b[body + i] ^ b[mask + (i & 3u64)]) }
+              if (goodSize(size)) {
+                // the launcher watches this file; the line break marks it complete
+                size.push(10u8)
+                val f = fs.open(b"size", 1u64)
+                if (f != 0u64) {
+                  fs.write(f, size)
+                  fs.close(f)
+                }
+              }
             } else if (h == cam && op <= 2u8) {
               if (camMsg.len + len > maxFrame) {
                 gone = true
@@ -533,9 +643,12 @@ partial fun main(io: Io): U8 {
         } else { pend.set(h, b) }
       }
     }
+    // nobody watches: no work; the network is behind: no frames that would arrive late
+    steer(net, grab, held, viewer.h == 0u64 || (confirms && flight >= maxFlight))
   }
   fs.remove(b"video.sock")
   fs.remove(b"cam.sock")
   fs.remove(b"audio.sock")
+  fs.remove(b"grab.sock")
   0u8
 }

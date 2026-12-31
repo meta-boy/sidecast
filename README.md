@@ -4,6 +4,9 @@ A virtual monitor of this Hyprland laptop shown in a browser on the Mac, and the
 a webcam here. This laptop's sound plays on the Mac. The Mac needs only Chrome (or a current Safari).
 
     sidecast start | stop | status | url | log
+    sidecast place left | right | above | below | XxY
+
+`place` is remembered. `XxY` is the top left corner in Hyprland's layout, for example `-1920x200`.
 
     virtual monitor -> build/sidecast-grab -> ffmpeg (VA-API H.264) -> build/sidecast -> browser
     "Mac" speaker (null sink) -> ffmpeg (raw samples) -> build/sidecast -> browser
@@ -21,14 +24,30 @@ everything and proves the server's two laws (frame bounds, masking).
    `options v4l2loopback video_nr=10,11 card_label="Enhanced Webcam,Mac Camera" exclusive_caps=1,1`
    then `sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback` with no app using a virtual camera.
 
+## The whole MacBook panel
+
+macOS keeps browser full screen below the notch. `mac/Sidecast.swift` shows the page over the whole
+panel; the notch covers a little of the top middle. It needs the Xcode command line tools; how to build
+it is in its first lines.
+
+## Over a USB cable
+
+With a USB-C data cable the Mac offers a network over USB (measured: 10 Gbit/s with a USB 3 cable, 480 Mbit/s without; 1.5 ms), free of Wi-Fi delays.
+Once: turn on Remote Login on the Mac (System Settings, General, Sharing) and run `sidecast usb <Mac user>`.
+From then on sidecast opens the page at `http://localhost:8470` on the Mac whenever the cable is in, through
+SSH with a key that can do nothing else. The NetworkManager profile `sidecast-usb` keeps the link up.
+
 ## Settings
 
 `~/.config/sidecast/config`, shell syntax; the defaults are at the top of `sidecast`:
-`SIZE=1920x1200 FPS=60 BITRATE=20M AUDIO=default POSITION=auto-right SCALE=1 PORT=8470`.
+`SIZE=auto FPS=60 BITRATE=12M (whole M) AUDIO=default POSITION=auto-right SCALE=1 PORT=8470`.
+`SIZE`: `auto` gives the monitor the shape of the browser page (1920 wide); `1920x1200` and the like fix it.
 `AUDIO`: `default` sends all sound to the Mac while sidecast runs, `on` only what you send to the
 speaker "Mac", `off` none.
 
 ## Latency
+
+The page confirms each frame and at most 4 are on their way; `sidecast log` shows the round trip.
 
 `export SIDECAST_STAMP=1` in the config stamps frames with their capture time; with
 `window.measure = true` in the page, `stats.late` lists their age in ms when drawn (the clocks of

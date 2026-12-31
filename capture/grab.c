@@ -2,17 +2,20 @@
 // the screen changed (at most FPS a second), and the last one again IDLE_FPS times a second while
 // nothing changes. With SIDECAST_STAMP=1 every frame carries the time it was captured, as 32 black
 // or white 16x16 blocks at the top left (milliseconds, lowest bit first), to measure latency.
-// The first line on stderr is "size W H". Exits when the output disappears or changes size.
+// With SIDECAST_CONTROL=<Unix socket>, `p` read from it holds the output back and `r` lets it go on
+// with the newest picture. The first line on stderr is "size W H". Exits when the output disappears or changes size.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <time.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/timerfd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <wayland-client.h>
@@ -88,6 +91,42 @@ static struct ext_image_copy_capture_frame_v1 *request(struct ext_image_copy_cap
     return fr;
 }
 
+// Three buffers: one the compositor fills, the newest complete one, and one being written. The writer
+// is a thread of its own, so that a slow encoder never delays the request for the next frame.
+static uint8_t *px[3];
+static struct wl_buffer *bufs[3];
+static size_t size;
+static int filling = 0, newest = -1, writing = -1, fresh, held, do_stamp;
+static int64_t gap, idle;
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv;
+
+static void *writer(void *arg) {
+    int64_t sent = 0;
+    pthread_mutex_lock(&mu);
+    for (;;) {
+        int64_t due = sent + (fresh ? gap : idle);
+        if (newest < 0 || held) { pthread_cond_wait(&cv, &mu); continue; }
+        if (now_ns(CLOCK_MONOTONIC) < due) {
+            struct timespec t = {due / 1000000000LL, due % 1000000000LL};
+            pthread_cond_timedwait(&cv, &mu, &t);
+            continue;
+        }
+        writing = newest;
+        fresh = 0;
+        sent = now_ns(CLOCK_MONOTONIC);
+        pthread_mutex_unlock(&mu);
+        for (size_t at = 0; at < size;) {
+            ssize_t k = write(1, px[writing] + at, size - at);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) exit(0);
+            at += k;
+        }
+        pthread_mutex_lock(&mu);
+        writing = -1;
+    }
+}
+
 int main(int c, char **v) {
     if (c != 3) die("usage: grab OUTPUT FPS");
     int fps = atoi(v[2]);
@@ -107,55 +146,69 @@ int main(int c, char **v) {
     ext_image_copy_capture_session_v1_add_listener(ses, &sl, NULL);
     while (!ready && !stopped) if (wl_display_dispatch(dpy) < 0) die("connection lost");
     if (stopped || fmt == UINT32_MAX) die("no usable capture format");
-    size_t size = (size_t)W * H * 4;
+    size = (size_t)W * H * 4;
     int fd = memfd_create("sidecast", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, size)) die("cannot allocate the buffer");
-    uint8_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    uint8_t *last = malloc(size);
-    if (px == MAP_FAILED || !last) die("cannot map the buffer");
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, W, H, W * 4, fmt);
+    if (fd < 0 || ftruncate(fd, size * 3)) die("cannot allocate the buffer");
+    uint8_t *all = mmap(NULL, size * 3, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (all == MAP_FAILED) die("cannot map the buffer");
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size * 3);
+    for (int i = 0; i < 3; i++) {
+        px[i] = all + size * i;
+        bufs[i] = wl_shm_pool_create_buffer(pool, size * i, W, H, W * 4, fmt);
+    }
     fprintf(stderr, "size %u %u\n", W, H);
     fcntl(1, F_SETPIPE_SZ, 1 << 20);
 
-    int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    int do_stamp = getenv("SIDECAST_STAMP") != NULL, fresh = 0;
-    int64_t gap = 750000000LL / fps, idle = 1000000000LL / (fps > IDLE_FPS ? IDLE_FPS : fps), sent = 0;
+    do_stamp = getenv("SIDECAST_STAMP") != NULL;
+    gap = 750000000LL / fps;
+    idle = 1000000000LL / (fps > IDLE_FPS ? IDLE_FPS : fps);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&cv, &ca);
     struct ext_image_copy_capture_frame_v1 *fr = NULL;
-    int have = 0;
+    int ctl = -1;
+    const char *path = getenv("SIDECAST_CONTROL");
+    if (path) {
+        struct sockaddr_un a = {.sun_family = AF_UNIX};
+        snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+        ctl = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (connect(ctl, (struct sockaddr *)&a, sizeof a)) die("cannot reach the server");
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, writer, NULL)) die("cannot start the writer");
     for (;;) {
-        if (!fr) fr = request(ses, buf);
+        if (!fr) fr = request(ses, bufs[filling]);
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
-        struct pollfd p[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {tfd, POLLIN, 0}};
+        struct pollfd p[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {ctl, POLLIN, 0}};
         if (poll(p, 2, -1) < 0 && errno != EINTR) die("poll");
         if (p[0].revents) { if (wl_display_read_events(dpy) < 0) die("connection lost"); }
         else wl_display_cancel_read(dpy);
         if (wl_display_dispatch_pending(dpy) < 0) die("connection lost");
         if (stopped || constrained) { fprintf(stderr, "grab: the output changed or went away\n"); return 3; }
         if (frame_done || frame_failed) {
-            if (frame_done) { memcpy(last, px, size); if (do_stamp) stamp(last); have = fresh = 1; }
+            if (frame_done) {
+                if (do_stamp) stamp(px[filling]);
+                pthread_mutex_lock(&mu);
+                newest = filling;
+                fresh = 1;
+                for (filling = 0; filling == newest || filling == writing;) filling++;
+                pthread_cond_signal(&cv);
+                pthread_mutex_unlock(&mu);
+            }
             ext_image_copy_capture_frame_v1_destroy(fr);
-            fr = request(ses, buf);   // before the slow write below, or the next frame is missed
+            fr = request(ses, bufs[filling]);
             wl_display_flush(dpy);
         }
-        uint64_t n;
-        if (read(tfd, &n, 8) < 0 && errno != EAGAIN) die("timer");
-        int64_t now = now_ns(CLOCK_MONOTONIC);
-        if (have && now >= sent + (fresh ? gap : idle)) {
-            for (size_t at = 0; at < size;) {
-                ssize_t k = write(1, last + at, size - at);
-                if (k < 0 && errno == EINTR) continue;
-                if (k <= 0) return 0;
-                at += k;
-            }
-            sent = now;
-            fresh = 0;
-        }
-        if (have) {
-            int64_t due = sent + (fresh ? gap : idle);
-            struct itimerspec it = {{0, 0}, {due / 1000000000LL, due % 1000000000LL}};
-            timerfd_settime(tfd, TFD_TIMER_ABSTIME, &it, NULL);
+        if (p[1].revents) {
+            char c[64];
+            ssize_t k = read(ctl, c, sizeof c);
+            if (k <= 0) return 0;
+            pthread_mutex_lock(&mu);
+            held = c[k - 1] == 'p';
+            pthread_cond_signal(&cv);
+            pthread_mutex_unlock(&mu);
         }
     }
 }

@@ -1,11 +1,13 @@
 #!/bin/bash
 # sidecast: a virtual monitor of this laptop in the Mac's browser, and the Mac's camera here
 #   sidecast start | stop | status | url | log
+#   sidecast usb <user on the Mac>    once: lets sidecast reach the Mac over a USB cable
+#   sidecast place left | right | above | below | XxY    where the monitor is (remembered)
 set -u
 HERE=$(dirname "$(readlink -f "$0")")
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/sidecast
 RUN=${XDG_RUNTIME_DIR:?}/sidecast
-PORT=8470 SIZE=1920x1200 FPS=60 BITRATE=20M POSITION=auto-right SCALE=1
+PORT=8470 SIZE=auto FPS=60 BITRATE=12M POSITION=auto-right SCALE=1
 OUTPUT=SIDECAST CAM_NAME="Mac Camera" CAM_DEV="" GPU=/dev/dri/renderD128 AUDIO=default   # default: all sound goes to the Mac; on: only what you send there; off
 [ -f "$CONF/config" ] && . "$CONF/config"
 
@@ -13,6 +15,45 @@ token() {
   mkdir -p "$CONF"
   [ -s "$CONF/token" ] || (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$CONF/token")
   cat "$CONF/token"
+}
+# SIZE=auto: 16:10 until the browser tells its shape
+set_mode() {
+  local pos=$POSITION
+  [ -s "$CONF/position" ] && pos=$(cat "$CONF/position")
+  hyprctl eval "hl.monitor({ output = '$OUTPUT', mode = '$1@60', position = '$pos', scale = $SCALE })" >/dev/null
+  sleep 0.2; place_now >"$RUN/placed"
+}
+place_now() { hyprctl monitors -j | python3 -Ic 'import json,sys; [print("%dx%d" % (m["x"], m["y"])) for m in json.load(sys.stdin) if m["name"] == sys.argv[1]]' "$OUTPUT"; }
+# the wallpaper of the first other monitor, where awww draws it
+wallpaper() {
+  local img
+  command -v awww >/dev/null || return
+  img=$(awww query 2>/dev/null | grep -v ": $OUTPUT:" | sed -n 's/.*displaying: image: //p' | head -1)
+  [ -f "$img" ] && awww img -o "$OUTPUT" --transition-type none "$img" >/dev/null 2>&1
+}
+# a position chosen with another tool (display settings) since set_mode is kept
+adopt_place() {
+  local now; now=$(place_now)
+  [ -n "$now" ] && [ -s "$RUN/placed" ] && [ "$now" != "$(cat "$RUN/placed")" ] && echo "$now" >"$CONF/position"
+}
+mode_now() { hyprctl monitors -j | python3 -Ic 'import json,sys; [print("%dx%d" % (m["width"], m["height"])) for m in json.load(sys.stdin) if m["name"] == sys.argv[1]]' "$OUTPUT"; }
+# keeps the monitor in the shape the browser wants, also when another tool or a reload of
+# Hyprland's config changed it
+size_loop() {
+  local want got tries=0
+  while sleep 0.3; do
+    want=$SIZE
+    if [ "$SIZE" = auto ]; then read -r want 2>/dev/null <"$RUN/size" || continue; fi
+    [[ $want =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] || continue
+    got=$(mode_now)
+    if [ -z "$got" ] || [ "$got" = "$want" ]; then tries=0; continue; fi
+    echo "monitor: $got -> $want"
+    adopt_place
+    hyprctl eval 'hl.config({ render = { direct_scanout = 0 } })' >/dev/null
+    set_mode "$want"; sleep 0.5; wallpaper
+    [ "$SIZE" = auto ] && echo "$want" >"$CONF/last-size"
+    tries=$((tries + 1)); [ $tries -lt 3 ] || sleep 10   # Hyprland refuses it: do not insist
+  done
 }
 has_output() { hyprctl monitors all | grep -q "^Monitor $OUTPUT "; }
 find_cam() {
@@ -30,13 +71,45 @@ url() {
        echo "http://localhost:$PORT/#k=$(token)"; fi
 }
 
-screen_loop() {
+# "<address>%<interface>" of a Mac on a USB cable: it offers a network over USB
+usb_peer() {
+  local d i own a
+  for d in /sys/class/net/*; do
+    [ "$(cat "$d/device/../idVendor" 2>/dev/null)" = 05ac ] || continue
+    i=${d##*/}
+    own=$(ip -6 -o addr show dev "$i" scope link | sed -n 's/.*inet6 \([^/]*\).*/\1/p')
+    [ -n "$own" ] || continue
+    a=$(ping -6 -c 2 -W 1 "ff02::1%$i" 2>/dev/null | sed -n 's/.*from \(fe80[^%]*\)%.*/\1/p' | grep -vxF "$own" | head -1)
+    [ -n "$a" ] && { echo "$a%$i"; return; }
+  done
+  return 1
+}
+USB_SSH=(-F /dev/null -i "$CONF/usb_key" -o IdentitiesOnly=yes -o HostKeyAlias=sidecast-mac -o "UserKnownHostsFile=$CONF/known_hosts")
+# the page as http://localhost:PORT on the Mac, through the cable
+usb_loop() {
+  [ -s "$CONF/usb_user" ] || return
+  local peer
   while :; do
-    "$HERE/build/sidecast-grab" "$OUTPUT" "$FPS" |
+    if peer=$(usb_peer); then
+      echo "usb: Mac found"
+      ssh "${USB_SSH[@]}" -N -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=5 \
+        -o ServerAliveInterval=2 -o ServerAliveCountMax=3 -o Compression=no -o IPQoS=lowdelay -c aes128-gcm@openssh.com \
+        -R "localhost:$PORT:localhost:$PORT" -l "$(cat "$CONF/usb_user")" "$peer"
+      echo "usb: link closed"
+    fi
+    sleep 2
+  done
+}
+screen_loop() {
+  local size
+  while :; do
+    size=$(mode_now)
+    [ -n "$size" ] || { sleep 0.3; continue; }
+    SIDECAST_CONTROL=$RUN/grab.sock "$HERE/build/sidecast-grab" "$OUTPUT" "$FPS" |
       ffmpeg -hide_banner -loglevel warning -nostats -probesize 32 -analyzeduration 0 -vaapi_device "$GPU" \
-        -f rawvideo -pixel_format bgr0 -video_size "$SIZE" -framerate "$FPS" -i pipe:0 \
+        -f rawvideo -pixel_format bgr0 -video_size "$size" -framerate "$FPS" -i pipe:0 \
         -vf 'hwupload,scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=tv' \
-        -c:v h264_vaapi -async_depth 1 -bf 0 -g 30 -b:v "$BITRATE" -maxrate "$BITRATE" \
+        -c:v h264_vaapi -async_depth 1 -bf 0 -g 600 -b:v "$BITRATE" -maxrate "$BITRATE" -bufsize "$((${BITRATE%M} * 1000 / 5))k" \
         -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
         -fps_mode passthrough -flush_packets 1 -flvflags no_duration_filesize -f flv "unix:$RUN/video.sock"
     sleep 0.3
@@ -82,18 +155,46 @@ case "${1:-}" in
     hyprctl getoption render:direct_scanout -j | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["int"])' >"$RUN/scanout"
     hyprctl eval 'hl.config({ render = { direct_scanout = 0 } })' >/dev/null
     has_output || hyprctl output create headless "$OUTPUT" >/dev/null
-    hyprctl eval "hl.monitor({ output = '$OUTPUT', mode = '$SIZE@60', position = '$POSITION', scale = $SCALE })" >/dev/null
-    sleep 1
-    screen_loop & audio_loop & cam_loop &
+    if [ "$SIZE" = auto ]; then set_mode "$(grep -xE '[0-9]{3,4}x[0-9]{3,4}' "$CONF/last-size" 2>/dev/null || echo 1920x1200)"; else set_mode "$SIZE"; fi
+    sleep 1; wallpaper
+    size_loop & screen_loop & audio_loop & cam_loop & usb_loop &
     wait $server ;;
   cleanup)
+    adopt_place
     [ -s "$RUN/old-sink" ] && [ "$(pactl get-default-sink)" = sidecast ] && pactl set-default-sink "$(cat "$RUN/old-sink")"
     [ -s "$RUN/sink" ] && pactl unload-module "$(cat "$RUN/sink")"
     [ -s "$RUN/scanout" ] && hyprctl eval "hl.config({ render = { direct_scanout = $(cat "$RUN/scanout") } })" >/dev/null
     has_output && hyprctl output remove "$OUTPUT" >/dev/null; rm -rf "$RUN" ;;
   stop) systemctl --user stop sidecast && echo "Stopped." ;;
+  usb)
+    [[ ${2:-} =~ ^[A-Za-z0-9._-]+$ ]] || { echo "usage: sidecast usb <user name on the Mac>   (\"whoami\" there)"; exit 2; }
+    peer=$(usb_peer) || { echo "No Mac on a USB cable." >&2; exit 1; }
+    mkdir -p "$CONF"
+    [ -f "$CONF/usb_key" ] || ssh-keygen -q -t ed25519 -N "" -C sidecast-usb -f "$CONF/usb_key"
+    # the key may only open this one tunnel: no shell, no files
+    line="restrict,port-forwarding,permitlisten=\"localhost:$PORT\" $(cat "$CONF/usb_key.pub")"
+    link="http://localhost:$PORT/#k=$(token)"
+    echo "Mac at $peer. Enter your Mac password:"
+    # as base64 in single quotes the script passes any login shell, fish too; the app's source is the input
+    script=$({ echo "set -- ${line@Q} ${link@Q}"; cat "$HERE/mac/install.sh"; } | base64 -w0)
+    ssh -F /dev/null -o PubkeyAuthentication=no -o HostKeyAlias=sidecast-mac -o "UserKnownHostsFile=$CONF/known_hosts" -l "$2" "$peer" \
+      "sh -c 'eval \"\$(echo $script | base64 --decode)\"'" <"$HERE/mac/Sidecast.swift" || exit 1
+    echo "$2" >"$CONF/usb_user"
+    systemctl --user is-active -q sidecast && "$HERE/sidecast" stop
+    "$HERE/sidecast" start >/dev/null && sleep 3
+    echo "On the Mac open the app Sidecast (in Applications in your home folder; it fills the notch area too),"; echo "or in Chrome: $link" ;;
+  place)
+    case "${2:-}" in
+      left|right) pos=auto-center-$2 ;;
+      above) pos=auto-center-up ;;
+      below) pos=auto-center-down ;;
+      *) [[ ${2:-} =~ ^-?[0-9]+x-?[0-9]+$ ]] || { echo "usage: sidecast place left|right|above|below|XxY   (now: $(place_now))"; exit 2; }
+         pos=$2 ;;
+    esac
+    mkdir -p "$CONF"; echo "$pos" >"$CONF/position"
+    if has_output; then set_mode "$(mode_now)"; echo "Now at $(place_now)."; else echo "Saved for the next start."; fi ;;
   status) systemctl --user is-active sidecast; find_cam || echo "no virtual camera" ;;
   log) journalctl --user -u sidecast -n "${2:-40}" --no-pager -o cat ;;
   url) url ;;
-  *) echo "usage: sidecast start|stop|status|url|log"; exit 2 ;;
+  *) echo "usage: sidecast start|stop|status|url|log|place|usb"; exit 2 ;;
 esac

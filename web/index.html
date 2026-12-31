@@ -57,14 +57,26 @@ function configure(avcc) {
   decoder.configure({ codec, description: avcc, optimizeForLatency: true })
   wantKey = true
 }
+// the virtual monitor takes the shape of this page, 1920 wide
+let link, shapeAt
+function shape() {
+  clearTimeout(shapeAt)
+  shapeAt = setTimeout(() => {
+    const h = Math.min(1440, Math.max(900, 2 * Math.round(960 * innerHeight / innerWidth)))
+    if (link && link.readyState === 1) link.send(`1920x${h}`)
+  }, 600)
+}
+addEventListener('resize', shape)
 function connect() {
   const ws = new WebSocket(at('/ws'))
   let opened = false
+  link = ws
   ws.binaryType = 'arraybuffer'
-  ws.onopen = () => { opened = true; say('Connected') }
+  ws.onopen = () => { opened = true; say('Connected'); shape() }
   ws.onmessage = e => {
     const m = new Uint8Array(e.data), type = m[0], ms = new DataView(e.data).getUint32(1)
     if (type === 3) return play(e.data)
+    if (type) ws.send(m.slice(1, 5))   // confirms the frame: the laptop sends no more than a few ahead
     if (type === 0) return configure(m.slice(5))
     if (!decoder || decoder.state !== 'configured') return
     if (decoder.decodeQueueSize > 8) wantKey = true
@@ -72,7 +84,14 @@ function connect() {
     wantKey = false
     decoder.decode(new EncodedVideoChunk({ type: type === 1 ? 'key' : 'delta', timestamp: ms * 1000, data: m.subarray(5) }))
   }
-  ws.onclose = () => { say(opened ? 'Reconnecting…' : 'Cannot connect. Is sidecast running, and is the link current?'); setTimeout(connect, 1500) }
+  ws.onclose = e => {
+    if (e.code === 4001) {
+      say('Now shown in another window. Click to show it here.'); clearTimeout(hideAt)
+      return addEventListener('click', connect, { once: true })
+    }
+    say(opened ? 'Reconnecting…' : 'Cannot connect. Is sidecast running, and is the link current?')
+    setTimeout(connect, 1500)
+  }
 }
 
 // ---- the sound: 48 kHz 16-bit stereo, kept 20 to 80 ms ahead
@@ -164,6 +183,7 @@ $('cam').onclick = async () => {
   try { await startCamera() } catch (e) { stats.error = String(e); stopCamera(camera, ''); say('Camera: ' + e.message) }
   $('cam').disabled = false
 }
+if (!document.fullscreenEnabled) $('full').hidden = true   // the Mac app fills the panel already
 $('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()
 
 const awake = () => { if (navigator.wakeLock && !document.hidden) navigator.wakeLock.request('screen').catch(() => {}) }
