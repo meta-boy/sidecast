@@ -1,11 +1,11 @@
 # cd packaging/arch && makepkg -si
 pkgname=sidecast
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Extend a Hyprland desktop's screen and sound to a Mac, over USB or the network"
 arch=(x86_64)
 url=https://github.com/meta-boy/sidecast
-license=(custom)
+license=(MIT)
 depends=(hyprland ffmpeg libpulse python openssh wayland libdrm mesa curl iputils iproute2 systemd)
 makedepends=(git wayland-protocols)
 optdepends=('networkmanager: keeps the USB link up'
@@ -15,7 +15,7 @@ optdepends=('networkmanager: keeps the USB link up'
             'v4l2loopback-dkms: the Mac camera as a webcam')
 options=(!strip !debug)
 _clever=0.5.0
-source=("git+ssh://git@github.com/meta-boy/sidecast.git#tag=v$pkgver"
+source=("git+https://github.com/meta-boy/sidecast.git#tag=v$pkgver"
         "https://github.com/cleverlang/cleverlang/releases/download/v$_clever/clever-$_clever-linux-x86_64.tar.gz")
 sha256sums=(SKIP
             19fba207bed45fab9a80e4d573b0955dfcc1f8954158eecbf71b9d82d3e7084c)
@@ -29,4 +29,5 @@ package() {
   install -d "$pkgdir/usr/bin"
   ln -s /usr/lib/sidecast/sidecast "$pkgdir/usr/bin/sidecast"
   install -Dm644 README.md "$pkgdir/usr/share/doc/sidecast/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sidecast/LICENSE"
 }

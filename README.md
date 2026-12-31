@@ -22,7 +22,7 @@ everything and proves the server's two laws (frame bounds, masking).
 You need Hyprland (tested with 0.57), an x86-64 machine with an Intel or AMD GPU that encodes H.264,
 and a Mac with Apple silicon. For anyone, without root:
 
-    git clone git@github.com:meta-boy/sidecast.git && cd sidecast
+    git clone https://github.com/meta-boy/sidecast.git && cd sidecast
     ./install.sh
 
 or as an Arch package: `cd sidecast/packaging/arch && makepkg -si`. `sidecast doctor` says what is missing.
@@ -85,3 +85,7 @@ The server listens on loopback, in a kernel sandbox, and sees only `$XDG_RUNTIME
 Screen and camera need the token in the link; it is in `~/.config/sidecast/token`. Delete that file
 and restart to make old links useless. One viewer at a time: the newest wins. The Mac's
 mouse and keyboard do not control the laptop.
+
+## License
+
+MIT, see `LICENSE`.
